@@ -15,8 +15,9 @@
 //   6. Quick phrases: preset text snippets in the menu bar, one-click insert
 //      with ⌃1–⌃9 keyboard shortcuts; editable in Settings.
 //   7. Double-tap Option to search Obsidian .md / .sheet notes: floating Spotlight-like
-//      panel with Markdown preview (select/copy, jump to first match); vault
-//      path + exclude dirs configurable in Settings.
+//      panel with Markdown preview (select/copy, jump to first match); filename/path
+//      also match 拼音全拼+首字母前缀; vault path + exclude dirs in Settings.
+//      Session remembers the last query (select-all on re-open).
 //   8. Clipboard history (⌘⇧C): text + images (original on disk, thumbs in list);
 //      Enter copies; ⌥↵ inserts into editor.
 //
@@ -1893,6 +1894,13 @@ enum MarkdownVault {
         let root = URL(fileURLWithPath: vault, isDirectory: true)
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
         let qLower = q.lowercased()
+        // Precompute once per search — Latin queries may also match 拼音前缀.
+        let qPinyinKey: String? = {
+            guard !q.isEmpty else { return nil }
+            let key = String(qLower.filter { $0.isLetter || $0.isNumber })
+            guard !key.isEmpty, key.unicodeScalars.allSatisfy({ $0.isASCII }) else { return nil }
+            return key
+        }()
 
         guard FileManager.default.fileExists(atPath: root.path) else { return [] }
 
@@ -1939,9 +1947,9 @@ enum MarkdownVault {
                 continue
             }
 
-            let nameHit = title.lowercased().contains(qLower)
-                || rel.lowercased().contains(qLower)
-            if nameHit {
+            if nameOrPathMatches(
+                title: title, relativePath: rel, queryLower: qLower, pinyinKey: qPinyinKey
+            ) {
                 hits.append(NoteHit(url: url, relativePath: rel, title: title, rank: 0))
                 continue
             }
@@ -1963,6 +1971,55 @@ enum MarkdownVault {
             return $0.url.pathExtension.localizedCaseInsensitiveCompare($1.url.pathExtension)
                 == .orderedAscending
         }
+    }
+
+    /// Filename / relative-path hit: substring, or 拼音全拼/首字母 prefix (no mid-hit).
+    private static func nameOrPathMatches(
+        title: String, relativePath: String, queryLower: String, pinyinKey: String?
+    ) -> Bool {
+        if title.lowercased().contains(queryLower)
+            || relativePath.lowercased().contains(queryLower) {
+            return true
+        }
+        guard let qKey = pinyinKey else { return false }
+        let pathStem = (relativePath as NSString).deletingPathExtension
+        // Root notes: title == pathStem — transform once.
+        if pathStem == title || pathStem.isEmpty {
+            return pinyinPrefixMatches(title, key: qKey)
+        }
+        return pinyinPrefixMatches(title, key: qKey)
+            || pinyinPrefixMatches(pathStem, key: qKey)
+    }
+
+    private static func pinyinPrefixMatches(_ text: String, key: String) -> Bool {
+        guard !text.isEmpty else { return false }
+        let keys = pinyinSearchKeys(for: text)
+        return keys.full.hasPrefix(key) || keys.initials.hasPrefix(key)
+    }
+
+    /// System Latin transform — zero dictionary size. "北京笔记" → full `beijingbiji`,
+    /// initials `bjbj`. Non-letter separators start a new initials token.
+    private static func pinyinSearchKeys(for text: String) -> (full: String, initials: String) {
+        let mutable = NSMutableString(string: text) as CFMutableString
+        CFStringTransform(mutable, nil, kCFStringTransformToLatin, false)
+        CFStringTransform(mutable, nil, kCFStringTransformStripDiacritics, false)
+        let latin = (mutable as String).lowercased()
+
+        var full = ""
+        var initials = ""
+        var atTokenStart = true
+        for ch in latin.unicodeScalars {
+            if CharacterSet.alphanumerics.contains(ch) {
+                full.unicodeScalars.append(ch)
+                if atTokenStart {
+                    initials.unicodeScalars.append(ch)
+                    atTokenStart = false
+                }
+            } else {
+                atTokenStart = true
+            }
+        }
+        return (full, initials)
     }
 
     /// Cache key = vault path + excludes; guarded for background ⌘N walks.
@@ -2826,15 +2883,17 @@ final class NotesSearchPanel: NSPanel, NSTextFieldDelegate, NSTableViewDataSourc
         super.orderOut(sender)
     }
 
-    /// Drop list bodies and schedule WebKit teardown while the panel is hidden.
+    /// Drop edit resources while the panel is hidden.
+    /// Keeps `currentQuery` + `hits` + preview identity (`previewedPath` /
+    /// `previewedQuery` / `matchHint`) so a quick re-open can skip reloading the
+    /// same note — avoids a WebKit flash (especially body-match + pqJumpTo).
+    /// Teardown after `webViewTeardownDelay` still clears preview state.
     private func releasePreviewResources() {
         searchWork?.cancel()
         searchWork = nil
         searchGeneration += 1
         loadToken += 1
         pendingJump = nil
-        previewedPath = nil
-        previewedQuery = nil
         paneMode = .preview
         editingURL = nil
         editingVaultPath = nil
@@ -2847,16 +2906,11 @@ final class NotesSearchPanel: NSPanel, NSTextFieldDelegate, NSTableViewDataSourc
         newNoteCompletionToken += 1
         isPresentingNewNote = false
         pendingDirtySelectRow = nil
-        resultsVaultPath = ""
-        resultsExcludes = []
         settingsChangedDuringEdit = false
         editorView?.string = ""
         editorScroll?.isHidden = true
         previewWeb?.isHidden = false
         setSearchFieldInteractionEnabled(true)
-        hits = []
-        tableView.reloadData()
-        matchHint = ""
         statusLabel.stringValue = ""
         previewWeb?.stopLoading()
         scheduleWebViewTeardown()
@@ -2931,10 +2985,21 @@ final class NotesSearchPanel: NSPanel, NSTextFieldDelegate, NSTableViewDataSourc
             return
         }
 
-        // Fresh open: drop a stale subdirectory cache so ⌘N sees new folders.
+        // Re-open: restore last query (session-only); select-all so typing replaces.
         MarkdownVault.invalidateSubdirectoryCache()
-        searchField.stringValue = ""
-        runSearch("")
+        if searchField.currentEditor() != nil {
+            endEditing(for: searchField)
+        }
+        searchField.stringValue = currentQuery
+        updateSearchPlaceholder()
+        // Keep the prior list chrome visible; do not kick off a preview load here —
+        // runSearch → applySearchResults will select/preview once (avoids double
+        // body-read + WebKit render, and a selection flicker to row 0).
+        if !hits.isEmpty {
+            tableView.reloadData()
+            refreshStatusLine()
+        }
+        runSearch(currentQuery)
         // Finish chrome layout before focusing so the first IME keystroke
         // does not collide with an initial Auto Layout pass.
         contentView?.layoutSubtreeIfNeeded()
@@ -2946,6 +3011,7 @@ final class NotesSearchPanel: NSPanel, NSTextFieldDelegate, NSTableViewDataSourc
             self.makeFirstResponder(self.searchField)
             (self.searchField.currentEditor() as? NSTextView)?.inputContext?.activate()
             NSTextInputContext.current?.activate()
+            self.searchField.currentEditor()?.selectAll(nil)
             self.updateSearchPlaceholder()
         }
     }
@@ -3342,12 +3408,14 @@ final class NotesSearchPanel: NSPanel, NSTextFieldDelegate, NSTableViewDataSourc
            !results.contains(where: { Self.sameNoteURL($0.url, ensureHit.url) }) {
             results.insert(ensureHit, at: 0)
         }
+        // Capture before swapping `hits` — reopen / same-query refresh should not
+        // jump to row 0 when the previous note is still in the result set.
+        let previousURL = selectedHit?.url
         hits = results
         resultsVaultPath = vaultPath
         resultsExcludes = excludes
         settingsChangedDuringEdit = false
         tableView.reloadData()
-        previewedPath = nil  // force preview refresh for new results
         if results.isEmpty {
             clearPreview()
             let exists = FileManager.default.fileExists(atPath: vaultPath)
@@ -3361,12 +3429,18 @@ final class NotesSearchPanel: NSPanel, NSTextFieldDelegate, NSTableViewDataSourc
                let i = results.firstIndex(where: { Self.sameNoteURL($0.url, selectURL) }) {
                 return i
             }
+            if let previousURL,
+               let i = results.firstIndex(where: { Self.sameNoteURL($0.url, previousURL) }) {
+                return i
+            }
             return 0
         }()
         tableView.selectRowIndexes(IndexSet(integer: index), byExtendingSelection: false)
         tableView.scrollRowToVisible(index)
         // selectRowIndexes is a no-op when the row was already selected,
         // so selectionDidChange may not fire — always show once here.
+        // showPreview no-ops when the same path+query is already on screen
+        // (do not nil previewedPath here — that forced a flash on every reopen).
         showPreview(for: index)
         refreshStatusLine()
     }
@@ -4118,7 +4192,9 @@ final class NotesSearchPanel: NSPanel, NSTextFieldDelegate, NSTableViewDataSourc
         let hit = hits[row]
         let q = currentQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         let path = hit.url.path
-        if previewedPath == path, previewedQuery == q { return }
+        // Require a live WebView — after teardown previewed* may still be set
+        // until the next load, and we must not skip into a blank view.
+        if previewWeb != nil, previewedPath == path, previewedQuery == q { return }
         previewedPath = path
         previewedQuery = q
 
